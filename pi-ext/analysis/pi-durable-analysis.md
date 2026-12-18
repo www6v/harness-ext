@@ -6,6 +6,53 @@
 
 ---
 
+## 目录
+
+- [1. 总览](#1-总览)
+- [2. 核心概念 (Concepts)](#2-核心概念-concepts)
+- [3. 类型与标识系统](#3-类型与标识系统)
+  - [3.1 名义化 ID](#31-名义化-id-idkind-type)
+  - [3.2 Document 语义](#32-document-语义-documentsemantics)
+  - [3.3 Submission 生命周期](#33-submission-生命周期)
+  - [3.4 Task 状态机](#34-task-状态机-taskstates-r)
+  - [3.5 TaskDefinition](#35-taskdefinition)
+- [4. 持久化与恢复 (Persist and Resume)](#4-持久化与恢复-persist-and-resume)
+  - [4.1 Storage 后端](#41-storage-后端)
+  - [4.2 Resume / 重启](#42-resume--重启)
+  - [4.3 Sleep / Wake](#43-sleep--wake)
+  - [4.4 Cloudflare DO 唤醒模式](#44-cloudflare-do-唤醒模式)
+- [5. 错误处理与恢复 (Failures & Recovery)](#5-错误处理与恢复-failures--recovery)
+  - [5.1 崩溃循环保护](#51-崩溃循环保护)
+  - [5.2 onReport 诊断通道](#52-onreporterror-info)
+  - [5.3 失败 run 后的 queued input](#53-失败-run-后的-queued-input)
+- [6. 扩展系统 (Extensions)](#6-扩展系统-extensions)
+  - [6.1 Tools](#61-tools)
+  - [6.2 嵌套工具调用](#62-嵌套工具调用)
+  - [6.3 Hooks](#63-hooks)
+  - [6.4 Sections](#64-sections)
+  - [6.5 Wraps](#65-wraps)
+- [7. 代码模式 (Code Mode)](#7-代码模式-code-mode)
+- [8. Conversation 控制](#8-conversation-控制)
+  - [8.1 提交模式 whenBusy](#81-提交模式-whenbusy)
+  - [8.2 Reset / Handoff](#82-reset--handoff)
+  - [8.3 Compaction](#83-compaction)
+  - [8.4 Per-Conversation Agent](#84-per-conversation-agent)
+  - [8.5 Fork 与 Subagent](#85-fork-与-subagent)
+- [9. 观测面 (View / Watch / Events)](#9-观测面-view--watch--events)
+- [10. 遥测 (Telemetry)](#10-遥测-telemetry)
+- [11. Settings (运行策略)](#11-settings-运行策略)
+- [12. 环境抽象 (Environment)](#12-环境抽象-environment)
+- [13. Task 图与检查](#13-task-图与检查)
+- [14. 自定义状态 (Your Own State)](#14-自定义状态-your-own-state)
+- [15. Usage / 成本](#15-usage--成本)
+- [16. 关键模块索引 (src/)](#16-关键模块索引-src)
+- [17. 近期演进要点 (1.2 / 1.3 / Unreleased)](#17-近期演进要点-12--13--unreleased)
+- [18. 设计要点 / 取舍](#18-设计要点--取舍)
+- [19. 适用场景](#19-适用场景)
+- [20. 相关资源](#20-相关资源)
+
+---
+
 ## 1. 总览
 
 `pi-durable` 是 Pi 项目里面向「长时间运行、可中断、可恢复」的智能体场景而设计的运行时。它构建在两个基础之上：

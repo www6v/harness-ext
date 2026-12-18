@@ -6,6 +6,48 @@
 
 ---
 
+## 目录
+
+- [1. 一句话总览](#1-一句话总览)
+- [2. 架构分层图](#2-架构分层图)
+- [3. 磁盘格式：append-only 事件树](#3-磁盘格式append-only-事件树)
+  - [3.1 文件位置与命名](#31-文件位置与命名)
+  - [3.2 两种行](#32-两种行)
+  - [3.3 Entry 类型与「是否进入 LLM 上下文」](#33-entry-类型与是否进入-llm-上下文)
+  - [3.4 版本迁移](#34-版本迁移)
+- [4. 加载与索引：`SessionManager.open()`](#4-加载与索引sessionmanageropen)
+- [5. 上下文重建：投影管线](#5-上下文重建投影管线)
+- [6. 运行时状态恢复：`createAgentSession()`](#6-运行时状态恢复createagentsession)
+  - [工具装载 (tool loadout) 的恢复](#工具装载-tool-loadout-的恢复)
+  - [每次请求再投影](#每次请求再投影)
+- [7. 三种「恢复」入口](#7-三种恢复入口)
+  - [会话查找策略（`resolveSessionPath`）](#会话查找策略resolvesessionpath)
+  - [`--continue` 的「最近」定义](#--continue-的最近定义)
+- [8. 会话发现与选择器](#8-会话发现与选择器)
+- [9. 运行期热切换：`/resume` 的完整时序](#9-运行期热切换resume-的完整时序)
+  - [UI 侧的历史重放](#ui-侧的历史重放)
+- [10. cwd 丢失的降级路径](#10-cwd-丢失的降级路径)
+- [11. 分支、压缩与 resume 的关系](#11-分支压缩与-resume-的关系)
+- [12. 各模式的 resume 支持](#12-各模式的-resume-支持)
+- [13. 设计取舍总结](#13-设计取舍总结)
+- [14. 源码索引](#14-源码索引)
+
+### 图表索引
+
+| # | 图 | 类型 | 位置 |
+|---|---|---|---|
+| 1 | 六层架构与依赖方向 | `graph TB` | [§2](#2-架构分层图) |
+| 2 | Entry 类型与上下文归属 | `graph LR` | [§3.3](#33-entry-类型与是否进入-llm-上下文) |
+| 3 | `SessionManager.open()` 加载链路 | `flowchart TD` | [§4](#4-加载与索引sessionmanageropen) |
+| 4 | 投影管线四步 | `flowchart TD` | [§5](#5-上下文重建投影管线) |
+| 5 | 运行时状态恢复 | `sequenceDiagram` | [§6](#6-运行时状态恢复createagentsession) |
+| 6 | 会话查找策略 | `flowchart LR` | [§7](#会话查找策略resolvesessionpath) |
+| 7 | 会话发现与选择器 | `flowchart TD` | [§8](#8-会话发现与选择器) |
+| 8 | `/resume` 热切换全时序 | `sequenceDiagram` | [§9](#9-运行期热切换resume-的完整时序) |
+| 9 | cwd 丢失降级路径 | `flowchart TD` | [§10](#10-cwd-丢失的降级路径) |
+
+---
+
 ## 1. 一句话总览
 
 Pi 的 session resume **不是「反序列化一个 Agent 对象」**，而是：
