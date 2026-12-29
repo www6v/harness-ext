@@ -110,6 +110,86 @@ graph TB
 
   这条设计解决了两个真问题：worker facet **不可能**把 Chord 的 HTTP 栈拖进来（server 专属）；web facet **不可能**自带第二份 React（第二份 React 有自己的 context，Elanor 的组件包在它里面会找不到根）。
 
+### 2.1 Chord：对象内核
+
+Chord 的十条规定里，与 Pi Roam 最相关的几条（`packages/chord/docs/design.md:20`）：
+
+1. **不重启就 reload**。插件的新代码在运行的应用里接管：宿主继续跑，数据、打开的连接、能存活的工作都尽量存活。reload 是**显式**的（一个按钮或一条命令），**绝不在保存时自动触发**。
+2. **所有权**。每样东西有**恰好一个**拥有它的对象——最小到它所属的那一层。拥有者持有数据，在自己的方法里强制自己的规则，提供别人需要的操作。**没有人越过它**。
+3. **工厂只声明，Chord 负责激活**。工厂是同步的，只声明；Chord 做激活。工厂拿到的句柄在对象的整个生命期都有效。
+4. **native 只在对象里**。OS 级的值由拥有它的对象打开与关闭，只通过那个拥有者的方法、状态或 registry 条目到达别的插件。
+5. **错误长得像断线**。没有 request-id 框架；消费者处理一次失败的调用，就像处理一条掉掉的链路。引用会自己重新 hold。
+6. **永远是 tagged union**。状态、结果、结局都由 `kind` 区分；每个状态只带自己的字段。
+7. **可移植的内核**。一个宿主是"逻辑身份 + 一个世代"；facet 可以预先 import；值是 JSON 加字节，与传输无关。**Node 优先**，Cloudflare Durable Objects 之类留在可能性里。
+8. **context 在最后**。参数是必需参数，然后是 context，然后是可选参数。
+
+**核心概念表**（Chord design §2）：
+
+| 概念 | 是什么 |
+| --- | --- |
+| **host** | 一个参与者（一个进程、一个标签页、一个 DO）：逻辑身份 + 世代 |
+| **link** | 两个宿主之间的连接 |
+| **host kind / address** | 可寻址宿主的类型化描述 / 这种宿主的一个（`Session({id})`） |
+| **facet** | 一个插件对一种宿主的声明：它服务的类型、它的贡献；**自身无状态无行为** |
+| **object type** | 一个契约：名字、params（是哪个实例）、宿主地址、成员、版本 |
+| **object** | 每个 (type, params, principal key) 一个实例；`local` 是每个 (type, params) 一个 |
+| **principal** | 谁在调用；由链路盖戳，由应用定型 |
+| **reference** | `get` 返回的东西；让对象活着；被 await 时是活的、已 hydrate |
+| **event member** | 对象发出的一个 JSON 值（`self.events`）；发给绑在它上面的引用，**发完即弃** |
+| **document** | 一个对象拥有的、有名字的 JSON 值，在事务里写 |
+| **derive** | 从 watchable 算出来的值 |
+| **named query** | 一个 store 以名字提供的查询，参数 schema 在契约里（`queries`，`self.queries`） |
+| **live query** | 由 commit 保持最新的行：所有者自己的窗口（`self.query`），或任何对象在 store 宿主上读的命名查询（`self.liveQuery`） |
+| **list** | 屏幕加载更多的行：命名查询或有序成员，从顺序的一端起 |
+| **cached table** | 一张表的行由 commit 步骤存在内存里，按声明的索引归档，同步读（`self.cache`） |
+| **step check** | 一个事务声明的函数，在它的 commit 步骤里对缓存跑；抛了就拒绝这次 commit |
+| **admission** | 一个远端类型或一条路由的、**在构造或启动之前**的决定：一个有类型的值，或一次拒绝 |
+| **native** | 用 `self.open` 打开的 OS 级值；只在对象里 |
+| **routine** | 对象的常驻行为：`self.on(source, fn)`、`self.onLive(fn)` |
+| **job** | 一次调用启动的、活得比它久的活：意图、运行、完成 |
+| **registry** | 所有者的扩展点：每个贡献者一份贡献，由所有者组合 |
+| **shared store** | 一个 `local` 对象，在 per-principal 的 `remote` 视图后面持有共享数据 |
+| **ctx** | 每次调用：取消、principal、调用域内的引用 |
+| **revision** | （服务器世代，序号）：一个宿主运行的完整代码集 |
+
+**Chord 的宿主形状**（design §3）——这正好是 Pi Roam 的进程拓扑：
+
+```text
+client client client      浏览器、TUI：不可寻址
+   └──────┼──────┘
+        server            恰好一个，可寻址
+   ┌──────┼──────┐
+worker worker worker      按类型化地址寻址，按需启动
+```
+
+- **client**：只服务 `local` 类型（不可寻址）；没有 principal 或没有地址的宿主拒绝服务远端类型；client 调 server 时，principal 由 client 的认证盖戳；
+- **server**：恰好一个，可寻址，由自己的声明定 principal；
+- **worker**：多个，可寻址，principal 由**父进程盖戳**，由应用按需启动。
+
+**client 只能通过 server 到达 worker，worker 之间也只能通过 server**。这正是 Pi Roam 的路由形态。
+
+### 2.2 Durable：agent 运行时
+
+Durable 的核心概念（`packages/durable/README.md:92`）：
+
+- **Harness**：一个打开的存储 + 在它上面跑 agent 的机器。所有变更走**一条原子提交线**，**没提交的东西不展示**。
+- **Conversation**：一段转录。`root()` 首次使用时创建根 conversation；还可以创建更多并 fork。
+- **Entry**：一条**不可变**的转录记录：`pi.user` / `pi.assistant` / `pi.tool-result` / `pi.system` / `pi.reset`，或你自己的 kind。**模型看到的是最近一次 reset 之后的 entries**。
+- **Commit**：一次原子写。`conversation.commit((tx) => …)` 可以把追加 entries、编辑 documents、创建 tasks **一起**做——要么全存，要么全不存。
+- **Document**：存在转录旁边的、有类型的 JSON 状态，在 commit 里改。内置的有：每 conversation 的 agent 选择（`pi.agent`）、面向 provider 的会话身份（`pi.provider`）、进行中的生成与工具（`pi.live`）、排队的提交（`pi.inbox`）、花费（`pi.usage`）。
+- **Task**：一个**持久的状态机**，每一步存一个检查点，所以重启后的进程从最后一个继续。每个 task 有归属：它的 conversation，或另一个 task。Harness 把回答作为内置 task 跑：`pi.generation` 调模型并拥有它工具调用的 `pi.tool` tasks，等它们，把 run 交给下一次 generation。
+- **Submission**：交给 conversation 的东西，或是用户输入或是一条要写的 entry，可以等待它。
+- **Turn 与 run**：turn 是一次模型响应及其工具调用；run 是从一个输入到它最终答案的所有 turn。**conversation 在有 run 进行时是 busy 的**。
+- **Extension**：一组命名的工具、系统提示词段、钩子、包装器与 tasks。
+- **Registry**：这个进程安装的 extensions。**它可以在 Harness 运行时改变**；新的工作用新的状态。
+- **Agent**：一个 conversation 用什么跑：模型、思考级别、选中的 extensions、工具、指令、工作目录。**按 conversation 存为 `pi.agent` 里的名字，每次使用时对 registry 解析**。
+
+Durable 的核心规则（`packages/durable/docs/spec.md:31`）：
+
+> A Session atomically commits immutable entries, full task records, and Chord-tracked documents. Only committed state is observable. A commit marked deferred may be observed before it is stored.
+
+Durable 与 Chord **对齐**（Chord design §1.10）：在解决同一个问题的地方（commits、lines、loads、storage errors、watches）用**同一套规则与机制**。
+
 ---
 
 ## 3. 进程拓扑与生命周期
@@ -198,9 +278,9 @@ sequenceDiagram
     S->>P: {kind:"start", session, dir, lock, idleMs, codeCache, scripts, excluded, contracts}
     P->>P: contracts 不匹配 → {kind:"outdated"} → exit(0)
     P->>P: privateDirectory(dir)
-    P->>P: processLock("pi-roam-session:<dir>")  ← 前一个 worker 先收尾
+    P->>P: processLock("pi-roam-session:{dir}")  ← 前一个 worker 先收尾
     P->>S: {kind:"locked"}
-    P->>P: openPrivateStore(<dir>/store.sqlite)
+    P->>P: openPrivateStore({dir}/store.sqlite)
     P->>P: createHost(Session({session}), principal=worker(session))
     P->>S: host.connect(parent, {principal: SERVER, trusted: true})
     P->>P: plugins.load(host, {kind:"worker", core, scripts, modules: WORKER_MODULES})
@@ -711,13 +791,13 @@ reload **不是全有全无**，而是**逐插件**：
 
 页面的 step 还有一个守卫：若页面的 base 读到的文件是"重启后会加载的新版本"，该 step **失败自己的宿主并不发布任何东西**——因为对着新版 `/v1` 构建的插件脚本，跑在旧 base 的页面里会失败。
 
-### 6.6 热替换的世代
+### 6.5 热替换的世代
 
 apply 在页面、服务器、worker 都跑着的时候换掉一个插件的 facet。旧的世代在**没有任何东西再到达它**之后被回收；**同一时刻最多"当前世代"与"上一个世代"活着**（`docs/plugins.md:713`）。
 
 失败是**按宿主记的**（`src/plugin-failures.ts`）：`{kind:"server"}` / `{kind:"web"}` / `{kind:"session", session}`，每个宿主一份"现在在这儿失败的插件"。页面的那份有**两个来源**：构建失败，和 owner 的页面**报告回来**的加载失败（`pageFailed`）。列表只在**变化时**才发布。
 
-### 6.7 重启的三条路（一条代码路径）
+### 6.6 重启的三条路（一条代码路径）
 
 1. **`pi-roam restart`**：先做启动检查（checkout 的 lockfile、构建产物不比源码旧、设备策略），再向 **supervisor** 发 `{kind:"hand-over", helper}`，supervisor 拉起一个**脱离的 helper 进程**，helper 停掉旧 server、启动新 server。新 server 沿用旧的监听参数（从 supervisor 记着的命令行里解析出来）。
 2. **server 代码自己请求**：server 以退出码 `RESTART_EXIT = 75` 退出，supervisor **立刻**重启它。
@@ -727,7 +807,7 @@ apply 在页面、服务器、worker 都跑着的时候换掉一个插件的 fac
 
 ## 7. Things 层：thing / kind / workspace / role / tick
 
-Things 层（`src/things/`，约 5.2 万行）是 Pi Roam 的**共享数据模型**，也是权限模型的所在。
+Things 层（`src/things/`，203 个文件，约 5.2 万行）是 Pi Roam 的**共享数据模型**，也是权限模型的所在。
 
 ### 7.1 概念
 
@@ -736,81 +816,250 @@ Things 层（`src/things/`，约 5.2 万行）是 Pi Roam 的**共享数据模�
 | **place（地方）** | 树上的一个位置：最上面是 Global，往下是各种 workspace，再往下是 session。**地方持有东西** |
 | **workspace** | 一种有特定种类的 place（如"项目"）。workspace 本身**不是 thing**，它有自己的 tick |
 | **thing（东西）** | 某个 kind 的一件东西：文档、指令、SSH 主机、模型 provider 的登录……有名字、有内容、活在某个地方 |
-| **kind（种类）** | 东西的种类，由插件声明（`defineThing`，`src/things/kind.ts`）。一个 kind 声明它的**成员**和**tick** |
+| **kind（种类）** | 东西的种类，由插件声明（`defineThing`，`src/things/kind.ts:577`）。一个 kind 声明它的**成员**和**tick** |
 | **role（角色）** | 人 / 群 / agent 在一个地方或一件东西上的角色 |
 | **tick（权限档位）** | 某个 kind 定义的权限单位（Read / Write / Use …），**从某个 role 往上给** |
 | **rung（梯级）** | 角色的固定四档：`viewer < participant < editor < admin`（外加 `none` 表示移除） |
+| **elevation（提升）** | 一方在某地临时是 Admin（agent 的提权），有期限 |
 
-`src/things/rungs.ts`：
+**thing 到底是什么**：things store 的 `things` 表里的一行，加上它的 place、它的 role 行、它的 kind。表有 `things` `workspaces` `places` `records` `roles` `elevations` `elevationEnds` `switches` `marks` `kindForms` `archiveClock` `home` 和人群相关的表（`src/things/tables.ts`）。**store 是这些表的唯一写者**。
 
-```ts
-export const RUNGS = ["viewer", "participant", "editor", "admin"] as const;
-export const Role = oneOf("none", ...RUNGS);
-```
+一个 workspace 是一个特殊的 thing：它持有别的 thing。所有 workspace 通过**一个契约** `Workspace`（params `{ workspace }`）持有。
 
-- **Viewer**：读，看得见这个地方、它的东西和它的人；
-- **Participant**：使用并修改内容；
-- **Editor**：创建、移动、删除、改名、隐藏、配置；
-- **Admin**：分享，拥有全部 tick。
-
-**一个 tick 的 `atLeast` 可以分别给人和 agent**（`src/things/rungs.ts` 的 `AtLeast`）：
+**kind 是纯数据声明**：
 
 ```ts
-export type AtLeast = PartyAtLeast | { readonly people: PartyAtLeast; readonly agents: PartyAtLeast };
+export type KindInfo = {
+  name, contract, for, atLeast, here, roles, table,
+  make, placeAtLeast, override, appliesOnlyBelow,
+  input, seed, interface, summary, versions
+};                                                        // src/things/kind.ts:109
 ```
 
-这样"setup agent 是 Admin（能配置），session 自己的 agent 只是 Editor（不能改配置）"就自然表达了。插件还能加自己的 role（`plugin(...).role(name, { label })`），在 kind 的 tick 的 `atLeast` 里被引用。
+`defineThing` 通过 Chord 的 `remote(name, { version, params: THING_PARAMS, hostAddress: () => Server(), admission: ThingAdmission, state, methods, events, ticks })` 造出契约。`THING_PARAMS = { workspace, thing }`——**每个 thing 对象都按 (workspace, thing) 寻址**。
 
-### 7.2 写路径：权限如何被强制
+Chord 不知道的声明策略在装载时检查（`src/things/declaration.ts:34` 的 `checkTicks`）：每个 tick 要有 label；tick 名不含 `/`；**没有 tick 给 `name`**；一个 tick 只能给出它覆盖的受众的 tick。
+
+### 7.2 tick：一种"权限档位"
+
+一个 tick 是命名的能力（"read" "write" "configure" "spawn"），它的声明是：
+
+- `for`：`"people" | "agents" | "all"`；
+- `atLeast`：最低的、拥有它的 rung；
+- `here`：`true` 表示这个 rung 是**在打开它的那一层地方读的、不封顶**；
+- `gives`：这个 tick 顺带给出的成员与 tick。
+
+`plugins/markdown-documents/contract.ts:133` 是最好的例子：
+
+```ts
+export const DocumentKind = markdownDocumentsPlugin.thing("document", {
+  version: 1,
+  make: { atLeast: editor },
+  state: { ...DocumentText.state },
+  methods: { edit, send, readText, writeText, ...DocumentText.methods },
+  events: { ...DocumentText.events },
+  ticks: {
+    read:  { label: …, gives: ["readText", "send", …],        atLeast: viewer },
+    write: { label: …, gives: ["read", "writeText", "edit", …], atLeast: participant },
+  },
+  input: obj({ markdown: opt(DocumentMarkdown) }),
+});
+```
+
+**这一层强制的不变式**：*能编辑的 tick 必须给出能读的那个*——没人能写一份自己看不见的文档。
+
+### 7.3 授予模型：place + role，而不是所有权
+
+**workspace 持有东西，靠的是 place + role，不是所有权**：
+
+- thing 的 **place** 是一条 workspace id 的路径；workspace 的 children 是归在它下面的东西（`src/things/tree.ts`、`filed-below.ts`）；
+- 一个 party（人或 agent）在某个 place 上有一行 **role 行**（`RoleRow`，由 `src/things/role-rows.ts` 写），给出一个 rung 或一个插件 role；
+- 从 rung + kind 的 rung 表，调用方拿到这件东西的 **tick 集合**。**这就是全部的授予模型**。
+
+所以"持有" = *调用方在这件东西的 place（或其上方某个 place）有角色，且该角色的 rung 够到调用方想要的 tick*。
+
+**rung 表**（`src/things/rung-table.ts:46` 的 `rungTableOf`）把 kind 声明的 tick 折叠成：
+
+```ts
+type RungTable = { rungs, roles, here };
+```
+
+- `rungs`：每个 rung × 每个受众，有哪些 tick；
+- `roles`：每个插件 role 的 rung 与它带的 tick；
+- `here`：`here: true` 的 tick。
+
+`rungTableOf` 会**闭包这张表**：一个 tick 若 *gives* 另一个 tick，就把后者传播到所有拥有前者的 rung（`checkParties`、`checkClosed`）。
+
+### 7.4 三条规则
+
+`src/things/rules.ts`——"无状态的访问规则"：
+
+- **规则 (a)** `accessHere(above, own, kinds)`（`:85`）：一个 workspace 在它的 place 上**有什么可用**：switch（它自己的 override kind、"quiet" kind）、seed，以及从上面继承下来的 kind。
+- **规则 (b)** `ticksOfRole(table, role, audience)`（`:134`）与 `ticksThrough(table, role, through, audience)`（`:144`）：一个角色的 tick，以及一个角色*穿过*下方某个地方得到的 tick（加上那个地方的 `here` tick）。
+- **规则 (c)** `src/things/thing-rung.ts:42` 的 `thingRole({home, thingNone}, opened)`：**一件东西对某个调用方的角色**。`homeWalkOf`（`:18`）走那条 place 路径；`thingSideOf`（`:32`）在"home 角色"和"没有角色"之间选；`thingRole` 把穿过下方地方得到的角色**封顶到 `participant`**，再取它与 home 角色的较高者。这就是"从上方来的东西"的规则：**通过下方的 place 打开一件东西，那条路最多给 Participant**。
+
+`thingAnswerOf`（`rules.ts:158`）造出 **Answer**——"这个调用方能对这件东西做什么"的线上形状：
+
+```ts
+// src/things/contract.server.ts:373
+{ kind, version, ticks, depth, name, implements, above?, makes? }
+```
+
+`ticks` 是**已经通过 `gives` 展开过的**扁平 tick 名集合，加上这些 tick 给出的成员。`depth` 是答案来自那条路径的深度。
+
+> **铁律**：永远不要手工展开一个 answer。只有两种形式——`granted`（集合）和 `answer`（同样的 tick 作为数据）。
+
+### 7.5 访问规则：一个规则集，两个读者
+
+`src/things/access-rules.ts`（997 行）：
+
+```ts
+export class AccessRules implements Asks {           // :241
+  who(caller): Who                                    // :279
+  roleAt(who, workspace): RoleAnswer                  // :326
+  answer(workspace, thing, caller): Answer | undefined  // :428
+  available(workspace, thing): ThingHere | undefined     // :440
+  ownRole(workspace, own, who): RoleAnswer | undefined   // :560
+  walkOf(workspace): WalkStep[] | undefined             // :597
+}
+```
+
+- `Who` = `{ key, entries, server, parties, audience }`——调用方的身份：它的人、它的 agent（一个 session 的 worker）、它的群，以及它是不是 server。
+- `roleAt` 从东西的 place **向上**走 role 行：**路上第一个有该 party 的行赢**；一个没有行的私有 place 递归到父级。
+- `answer` 把规则 (a)（`available`）、规则 (b)（穿过该地方的 tick）与规则 (c)（`thingRole`）组合成 Answer。
+
+模块级 helper：`computeAccess`（`:930`）、`stepAccess`（`:946`）、`stepRoles`（`:965`）——后两个在**某一步自己的快照**上建立访问规则，这就是写如何自我检查（见下）。
+
+### 7.6 两次准入
+
+Things 层有**两个不同的准入**：
+
+**(a) 读侧准入：谁到底能不能持有这件东西**
+
+`src/things/admission.ts:61` 的 `admitThing(contract)`——"每个 kind 唯一的准入"。每个 kind 的对象都用它服务（`src/things/thing-server.ts:207`）：
+
+```ts
+serve(Kind.contract, factory, { admit: admitThing(Kind.contract), accepts: … });
+```
+
+- **server** 分支：全部 tick，只要东西的行与它的 holder 行还在（server 是受信代码，它直接读行）；
+- 其他调用方：World 给出的 **Gives 答案**（`givesOf`）——调用方在那个 workspace 上的 tick 集合；
+- `admissible(answer, contract)`（`:135`）裁决三种结果：`DENIED`（"things: nothing given here"）、`CATCHING_UP`（**World 还没对这个调用方答过——读者要等，而不是被告知"没有"**）、或允许；
+- `allow({granted, caller})` 给工厂一个 `granted: ReadonlySet<GrantedName<C>>`——tick、这些 tick 给出的 tick，以及它们给出的成员（Chord 的那一个集合）。
+
+> **没有存在性预言机**：一件被拒的东西的方法就是不存在；`name` 是**实时读**的，所以改名不会重新准入任何人。
+
+**(b) 写侧准入：权限与结构**
+
+见 7.7。
+
+### 7.7 写路径：权限如何被强制
 
 ```mermaid
 flowchart TD
-    CALL["调用方：person / worker / server<br/>（principal → callerKey）"] --> TX["写事务：tx = store.tx(...)<br/>表：kind、workspace、person、role、tick…"]
-    TX --> CHK{"tx.check(...)"}
-    CHK --> PERM["① permission：调用方的权限<br/>access-rules.ts 的 stepAccess<br/>读 caches（step 的读集）"]
+    CALL["调用方：person / worker / server<br/>（principal → callerKey）"] --> OBJ["thing 对象（已在 serve 时准入）<br/>granted 集合已在手上"]
+    OBJ --> TX["store.write(fn, ctx, guarded(...))<br/>→ writeIn(gated) → writeOnce"]
+    TX --> CHK{"tx.check(read => …)"}
+    CHK --> PERM["① permission：调用方的权限<br/>stepAccess / stepRoles<br/>读这一步自己的快照"]
     PERM -->|拒绝| REF["抛 forbidden<br/>调用方学不到目标是什么"]
-    PERM -->|允许| STRUCT["② structure：这次写的结构对不对<br/>（重复声明、版本、形状…）"]
+    PERM -->|允许| STRUCT["② structure：这次写的结构对不对"]
     STRUCT -->|不合法| REF2["抛 invalid / forbidden"]
     STRUCT -->|合法| BODY["写的主体：只 stage，不拒绝"]
-    BODY --> COMMIT["commit 步骤"]
-    COMMIT --> PUB["World.apply：<br/>丢掉失效的 memo、<br/>问并通知 views"]
-    PUB --> LIFE["commit 后：deleted 钩子、<br/>移除的人的清理、<br/>种子 thing 重建"]
+    BODY --> EFF["同一 commit 内必须落地的效果<br/>cleanup.settle · lifecycle.retireIn ·<br/>removal.removeIn · personsRemoved.removedIn"]
+    EFF --> COMMIT["commit"]
+    COMMIT --> PUB["world.apply(commit)：<br/>丢掉失效的 memo、重算 answers、<br/>问并通知 views 与 lists"]
+    PUB --> LIFE["commit 后：archivedChanged、pendingRun.cut"]
     PUB --> ANS["写返回"]
 ```
 
-三个关键点（`src/things/checks.ts:1`、`src/things/store.ts:1`、`src/things/world.ts:1`）：
+三个关键点：
 
-1. **权限先判，结构后判**。这样被权限拒绝的调用方**学不到任何关于目标的信息**（不泄漏"这个 thing 存不存在"）。
-2. **判断发生在 commit step 里**（`tx.check`），也就是"这次写真正落地的那一刻"，而不是请求进来的时刻。这样并发写的定序与权限判断在同一把锁下，不会出现"判权限时还是 Editor，提交时已经降级"。
+1. **权限先判，结构后判**。被权限拒绝的调用方**学不到任何关于目标的信息**（不泄漏"这个 thing 存不存在"）。
+2. **判断发生在 commit step 里**（`tx.check`），而且读的是**这一步自己的快照**（`readsOf(this.#c, read)` + `stepAccess`/`stepRoles`）。于是**权限判定与它守卫的写是"commit 时刻的一个决定"**——在判定与写之间，东西不能变。
 3. **写的主体只 stage，不拒绝**——拒绝集中在 check 里，保证"要么整写生效，要么完全不生效"。
 
-### 7.3 World：内存里的世界
+store 的写路径（`src/things/store.ts`）：
 
-World（`src/things/world.ts`）是 things store 的**表在内存中的镜像**（Chord 的 cached tables，`caches.ts`）加上算在上面的规则与跟随它们的视图：
+- `write`（`:718`）→ `gated`（`:707`，**恢复进行中时拒绝一切写**）→ `writeIn`（`:768`，`OWNERS_CHANGED` 时重试）→ `writeOnce`（`:783`）：
+  1. `checks.put(tx, checked)`——把判定**装进事务**，不是在事务之前；
+  2. 跑主体；
+  3. 同一 commit 内必须落地的效果；
+  4. commit 之后：`archivedChanged` `archivedRemoved` `pendingRun.cut` `pendingRun.removed`。
 
-- **替代手工的访问索引**：不手工加载/遗忘任何东西，不在 commit 后重读；一次写什么都不用手工说，**缓存的变更流**告诉你哪些行变了；
-- **一次 commit 只跟一次**（`self.subscribeCommit`），而且是在**这次 commit 的发布之内**：memo 丢弃、视图被问并被通知，**都发生在这次 commit 里，在写返回之前**。所以调用方的下一次准入看到的是最新状态；
-- **角色查询是记忆化的**：每个调用方在每个 workspace 上的 role 都被缓存，直到相关 commit 改掉它。一次角色查询是从 workspace 向上走到 Pi 的 3~5 次键读（`src/things/access-rules.ts:1`），**从不向下走**；
-- **视图被告知的是"变化的答案"**：一个只变了答案的视图会拿到**新对象**（Chord 先按身份比较），没变的东西保持原对象，页面因此不重建。
+`Checks.put` 的形状（`src/things/checks.ts:98`）：
 
-### 7.4 权限规则的两套读者
+```ts
+tx.check((read) => {
+  const asks = this.#rulesOf(read);
+  if (permission && !permission.allowed(asks)) throw permission.refusal();
+  structure?.(asks);
+});
+```
 
-`src/things/access-rules.ts:1` 明确写着：**一套规则，两个读者**：
+### 7.8 World：内存里的世界
 
-| 读者 | 怎么读 | 用途 |
-| --- | --- | --- |
-| World | 用**已采纳的**缓存 + 自己的 memo | 回答"这个 workspace 给调用方什么"、"调用方在群里的权限" |
-| 写事务的 step check | 用**该次写自己的** memo（只活这一次检查） | 判定这次写是否允许 |
+World（`src/things/world.ts`，2929 行）是 things store 的**表在内存中的镜像**（Chord 的 cached tables，`caches.ts`）加上算在上面的规则与跟随它们的视图。
 
-这保证了两者**永远一致**（同一套规则），但**互不污染**（写检查的临时 memo 不会跟随已采纳的 commit）。
+**它替代了手工的访问索引**：不手工加载/遗忘任何东西，不在 commit 后重读；一次写什么都不用手工说，**缓存的变更流**告诉你哪些行变了。
 
-### 7.5 读路径：列表与视图
+**它做什么**：
 
-- **live query**：行由 commit 保持最新——所有者的自己的窗口（`self.query`），或任何对象都能读的命名查询（`self.liveQuery`）；
-- **list**：屏幕加载更多的行——从顺序的一端开始的连续行（`self.list`）；
-- **cached table**：表在内存中按声明的索引（`byEq`、`byPrefix`）与顺序索引归档，读是同步的。
+| 方法 | 作用 |
+| --- | --- |
+| `attach(at, caller, observer)`（`:603`） | 读侧：在某 workspace 上挂一个读者，算出它的答案（`Gives`）并流给观察者。`admitThing` 读的就是它 |
+| `answerNow(workspace, thing, caller)`（`:1069`） | 一次性答案，不挂载 |
+| `attachView` / `attachChildren` / `attachOnPath` / `attachLine` / `attachActivity` / `attachKindPulse` / `attachMovePulse` / `attachArchived` / `attachGroup` / `attachList` / `attachValue` | 各种视图的挂载 |
+| `held()`（`:1109`） | 当前挂着的���（记忆化的 workspace、视图、计算列表、被观察的 workspace、询问者的 presence 路径） |
+| `close()`（`:1138`） | 全部卸载 |
+| **`apply(commit)`**（`:1205`） | **每次 commit 的对账** |
 
-Things 层自己提供了 `Lists` / `Selections` 等视图，页面侧 `src/things/lists-page.ts` 消费它们。
+**`apply(commit)` 的对账过程**——store 订阅它（`src/things/store.ts:569`）：
+
+```ts
+self.subscribeCommit((commit) => world?.apply(commit));
+```
+
+所以 World 在**commit 的发布之内**对账：一次 commit 的帧先于描述它们的答案被发布。`apply` 读 `commit.changes(...)`（workspaces / things / places / elevations / roles / switches / invites / groups / persons / groupMembers），填一份 `Pending` 记录，然后依次：
+
+- `#askGives(pending)`（`:1383`）——重答变更 workspace 及其下方的视图、变更的人的视图、role 行所在 party 的视图；
+- `#askLists`（`:1411`）——整表地问，或**按 key 打补丁**；
+- `#askRolePlaces` / `#askWatched` / `#askTargetNames`，然后 `views.apply(...)`。
+
+World 自己在 `WORLD_APPLY` 直方图里计时；计数器（`world-attaches` `world-asks` `world-computes` `world-makes` `world-lists` `world-patches` `world-apply`）是这一层的延迟仪器。
+
+**记忆化**：`#memos` `#memoKids` `#roles` `#rolesOf` `#rolesAt` `#holds` `#views` `#viewsAt` `#viewsOf` `#viewsByParty` `#lists` `#watches` `#paths` `#infos` `#archived` `#pickers` `#rolePlaces` `#targetNames` `#pulses` `#expiries`。
+
+**一次 commit 只跟一次**，而且是在 commit 的发布之内：memo 丢弃、视图被问并被通知，**都发生在这次 commit 里，在写返回之前**。所以调用方的下一次准入看到的就是最新状态。
+
+### 7.9 列表：两种
+
+`src/things/lists.ts`——每行的形状是统一的：
+
+```ts
+export const ThingListRow = obj({ thing, kind, implements, name, view, from, level, hidden,
+                                  available, letIn, fixed, kept, blocked, shares, ticks, places });  // :78
+export type RowAccess = { private, count, elevated };                                              // :118
+```
+
+- **整表**（things、管理列表、人群、picker）：每个 (list, workspace, caller, filter) 一个对象，每一行都在里面；
+- **分页表**（agent picker、一个 Selection、归档列表）：每个**屏幕**一个对象，屏幕保留一个窗口并要下一页。
+
+页大小 `PAGE = 50`（`src/things/list-objects.ts:117`）。
+
+服务端每个列表对象**为某个调用方服务，并对那个调用方准入**。整表用 Chord 的 list 读（**不带页大小**）读一个*源对象*的有序成员——源是 `ThingRows` `ShareRows` `LinkRows` `PickerRows` `AgentRows` `ManagedRows` `ArchivedRows` `PiLinkRows`——**全程跟着 World 走（经 `AccessHandles`）**。所以一行只对 World 准入的调用方产生。
+
+**实时路径**：World 算出行，每次 commit 发出**拼接（splice）**或**按 key 的补丁**；页面通过 `src/things/lists-page.ts` 订阅（每个列表对象一个 hook：`useSelection` `useLocate` `useTargetNames` `useWorkspace`）。
+
+一个 hold 的答案有四种：**loading**、**unavailable**（不在那里；picker 会说"那里没有 Share"）、**failed**（hold 被拒，用它自己的话）、**ready** 带它的行。
+
+### 7.10 缓存表
+
+`src/things/caches.ts`——store 的表在内存中，带索引：
+
+- `LIVE = { archivedAt: NOT_ARCHIVED }`、`FACTS`、`RUNS`；
+- `THINGS`（索引 `byKind`）、`WORKSPACES`（索引 `children` `childrenOf` `under` `underOf` `attentive`；有序 `recent`）、`PLACES`（`here` `ofKind`）、`ROLES`（`here` `byParty` `bySource`）、`ELEVATIONS`、`INVITES`、`SWITCHES`、`MARKS`、`PERSONS`。
+
+World **只读这些缓存**，store 是底层表的唯一写者。这就是"不要从别的插件读 things store"是铁律的原因——你会读到陈旧或未写的状态。
 
 ---
 
@@ -818,33 +1067,52 @@ Things 层自己提供了 `Lists` / `Selections` 等视图，页面侧 `src/thin
 
 ### 8.1 session 是什么
 
-一个 **session 是一个 place**，有自己的 agent：一个主 agent 和它启动的 subagents，每个在自己的 conversation 里（`docs/pi-roam.md`）。
+一个 **session 是一个 workspace kind**（`plugins/sessions/contract.ts`）：
 
-- session 的 agent 对**自己的 session** 是 Editor，对上面继承下来的最多是 Participant——**所以 agent 只能看到和改动人们明确给它的东西**；
-- agent 在一台**机器**上工作（This device / SSH 主机 / Radius 机器），在一个文件夹里，持有 "Work on it"，带编码工具（read/write/edit/bash）与终端；
-- 模型来自 owner 登录过的 model provider。
+```ts
+export const SessionWorkspace = sessionsPlugin.workspace("session", {
+  leaf: true, agent: true, make: { atLeast: editor },
+  input: obj({ shared, model, location, opensWith, nameFromFirstMessage }),
+  summary: SessionSummary,
+});
+```
+
+- `leaf: true`——session 之下没有 workspace；
+- `agent: true`——它可以持有 agent；
+- `make: { atLeast: editor }`——一个地方的 Editor 可以在那里建 session。
+
+**agent 是一个 thing kind**（`AgentKind`），它的 tick 表就是整个 agent 权限模型：
+
+| tick | for | gives | atLeast |
+| --- | --- | --- | --- |
+| `read` | all | — | viewer |
+| `send` | people | read | participant |
+| `stop` | people | read | participant |
+| `configure` | all | read, setModel, moveLocation, setCompaction, setMain | editor |
+| `archive` | all | read, archiveAgent | participant |
+| `spawn` | agents | read, addAgent, setTools | editor |
+
+注意 `spawn` 的 `for` 是 **agents**——只有 agent 能加 agent；`send`/`stop` 的 `for` 是 **people**——只有人能对它说话或叫停。
+
+**建一个 session 一定同时建恰好一个 agent**（`plugins/sessions/session.ts` 的 `making`）：
+
+```ts
+things: [{ kind: AgentKind, name: "Agent", input: { model, location, standIn }, fixed: true }]
+```
+
+`fixed: true` 表示 workspace 的 make 与 agent 的 make **在同一个 commit 里**发生。
 
 ### 8.2 Durable 在哪里跑
 
-**Durable 只在 session worker 进程内跑**，在 harness 插件的 worker facet 里（`plugins/harness/runtime.ts`）：
+**Durable 只在 session worker 进程内跑**，在 harness 插件的 worker facet 里（`plugins/harness/runtime.ts:110` 的 `harnessRuntime`）：
 
-> 一个宿主生命周期的对象，为该 session 运行 Durable。
+- `READY_MS = 10_000`——一次 submit 等 holding 第一个值的最长时间；
+- `open(runtime, sources, opening)` 依次造出：code mode 扩展、`ConversationSettings`、Durable 的存储（`StoreStorage.open(runtime.store, STORAGE_OWNER, context)`）、`Harness.open(storage, { models, identity, registry, settings, env, conversationCreated, onWake, onReport })`、`own`（harness 自己的扩展，前后两段）、`AgentParts`、`AppliedHolding`，最后 `await durable.root(context)`；
+- `own.before` = `[codemode, SENDERS]`，`own.after` = `[REPLIES, createFitImagesExtension(runtime.images)]`（`runtime.ts:519`）——**harness 自己的扩展在插件的之前与之后**。
 
-`plugins/harness/worker.ts` 是这个 facet 的入口，它服务：`HarnessPlugins`（所有插件贡献的 extension，按名字归并，重名报冲突）、`HarnessSettings`（run settings，每个字段一个 owner）、`HeldThings`、`SessionSettings`、`SessionHarness`（唯一贡献者），并贡献 places/tools 与 code mode。
+`harness` 对象暴露 `durable` `closing` `deadline` `active` `objects` `location` `locations` `env` `ready` `submit`。`submit` 的 deadline 是 `epochPlus(epochNow(), READY_MS)`，它做 mentions 展开、图片适配、构造 `inputDraft(author, text, placed, entry, chat)`，然后 `target.submit({ ...draft, requestId, whenBusy })`。
 
-**注册表的组合规则**（`plugins/harness/compose.ts`）：
-
-```ts
-export function pluginsByName(table, { report }) {
-  // 按插件名顺序遍历；重名的 extension 被报告，先到者保留
-}
-export function runSettings(table, { report }) {
-  // 每个顶层字段由第一个设置它的贡献者决定；冲突被报告
-  return { ...PI_ROAM_RUN_SETTINGS, ...settings };
-}
-```
-
-`PI_ROAM_RUN_SETTINGS = { steeringMode: "all", followUpMode: "all" }`——Pi Roam 覆盖了 Durable 的默认：所有排队中的 steer 在 run 的下一步一起进入，所有排队的 follow-up 在下一次 run 一起开始（Durable 默认每个 turn 一个，那样两个 subagent 的报告、或工作期间输入的两个更正，会各占一个 turn）。
+**服务器进程里没有 Durable**。它只是把 Durable 的类型 re-export 给插件（`src/api/v1/server.ts:100`）。
 
 ### 8.3 一次对话的内部结构
 
@@ -863,15 +1131,138 @@ flowchart TD
 
 Durable 的核心不变量：**Session 原子地提交「不可变 entry、完整 task 记录、Chord 跟踪的 document」三者，只有被 commit 的状态才可被观测**。所有流式输出、partial 工具结果、生成进度，都是这条 commit 线之后的投影。
 
-### 8.4 会话侧插件
+**Things 层从不写这些行，它只投影它们**：
+
+- **session workspace 行**带着 `busy` `run` `answeredAt` `wakeAt`——页面与 start pass 读的状态；
+- **报告路径**：worker 的 `onReport` 经 `OwnAgent.report`（`plugins/sessions/own-agent.ts`）到服务器，调 `store.report({ session, incarnation: ctx.incarnation, report })`。**incarnation 来自 context，绝不来自报告本身**——调用方不能冒充一个世代。
+
+### 8.4 报告围栏（report fence）
+
+`plugins/sessions/store.ts:886`：
+
+```ts
+export function fence(row, incarnation, report, current): "apply" | "sendWhole" | "behind" | "stale" {
+  if (!current) return "stale";
+  if (row.incarnation !== incarnation) return report.kind === "whole" ? "apply" : "sendWhole";
+  if (report.seq <= row.seq) return "behind";
+  return report.kind === "whole" || report.seq === row.seq + 1 ? "apply" : "sendWhole";
+}
+```
+
+| 结果 | 含义 |
+| --- | --- |
+| `apply` | 这是下一条：把它应用到行上 |
+| `sendWhole` | 不能作为增量应用（序号有缺口，或新世代来了个部分报告）：服务器必须把整个对话发过去 |
+| `behind` | 比行上已有的还旧：丢掉 |
+| `stale` | worker 没了（`current` 为假）：拒绝 |
+
+围栏是**两级的**：先在行上做一个便宜的决定，然后**在 commit 内部再查一次**：
+
+```ts
+tx.check(() => { if (!current()) throw new StaleReport(); });
+```
+
+所以一个在决定与提交之间被换掉的 worker **无法污染这一行**。
+
+### 8.5 转录：纯函数 + 活的尾巴
+
+`plugins/transcript/rows.ts`（886 行）——**无 I/O**，从 Durable 的 items 到显示行的纯函数。
+
+- `Row`（`:82`）的种类：`edge` `gap` `user` `answer` `activity` `call` `step` `thought` `results` `nested` `entry` `marker` `failed`；
+- `RunState = "settled" | "going" | "answered"`（`:150`）；`TailRow`（`:153`）：`working` `streaming` `queued` `handed` `compacting` `run-failed` `live-nested`；
+- `committedRows(items, cache, calls, standalone, placement, detail)`（`:266`）——**一遍**扫 items 找出结果与已发生的调用，**再一遍**出行。它发出 `edge` 行（之前还有历史吗）、`gap` 行、`user` 行、compaction 与 reset/handoff 的 `marker` 行、插件 entry 的 `entry` 行；
+- `tailRows(slices, committed, last, standalone, detail, previous)`（`:692`）——底部的**活**行：run 的 `working` 行、`streaming` 的答案（**按它提交后的答案的键**，这样列表保持高度）、排队的输入、进行中的 compaction、失败的 run、活的嵌套工具调用；
+- `withRunHeads(rows, cache)`（`:769`）在 agent 的每段 run 上加一个头。
+
+**live store**（`plugins/transcript/live-store.ts`）是页面看到的"现在正在做什么"：
+
+```ts
+export type LiveSlices = { answer, busy, failure, compactions, queued, slots, nested };
+export type SliceKey = keyof LiveSlices | "slot:<id>" | "nested:<id>";
+export class LiveStore { set(docs); get(key); subscribe(key, listener); settle(); }
+```
+
+`LiveStore.set(docs)` 读 `docs["pi.live"]` 与 `docs["pi.inbox"]`，标脏切片，并安排**下一动画帧**的一次 flush。数组没变的 slot 不再走一遍；flush 只把**变了**的切片发给它的订阅者。
+
+> **关键性质**：已提交的历史来自 Durable 的 entries（分页，有 gap）；**活的尾巴**来自 `pi.live`/`pi.inbox`；`tailRows` 把两者合成一个列表，**保持绘制相同的行是同一个对象**（`sameTail`）——所以一次流式 token 只重渲染正在流式输出的那段。
+
+### 8.6 harness：agent 运行时怎么被组装
+
+`plugins/harness/` 是 agent 运行时的**组合层**：决定 agent 里有哪些 **part**（插件的贡献）、这些 part 贡献哪些**工具**、**提示词**怎么拼、以及一个 part 什么时候必须**刷新**（"again-when"）。
+
+**一个 part 的形状**（`plugins/harness/harness-part.ts`）：
+
+```ts
+type HarnessPart = {
+  description, instructions,
+  tools, namespaces, ownNamespace,
+  kindTools: "withheld",
+  prompt?: readonly PromptSection[],
+  hooks?, tasks,
+  effect(h, context), again(refresh), env(location, context),
+  providers, ready(context),
+};
+```
+
+**组合规则**（`plugins/harness/compose.ts`）：
+
+- `pluginsByName`（`:13`）——**每个 extension 名字一个 owner**；重名的被报告，先到者保留；
+- `runSettings`（`:46`）——**每个顶层字段一个 owner**；第二个 owner 被报告；
+- `onlyContribution`（`:69`）——每个 session 输入一份贡献；第二份被报告。
+
+**安装**（`plugins/harness/installs.ts:59` 的 `Installs`）：**每个 extension 名字一个 owner、每个工具名字一个 owner**；`Entry` 带 `source`（`"own" | "plugin" | "kind"`）、`why`（`"install" | "name" | "withheld"`）与等待项；`change(source, changes)` 让先到的离开、后到的到达，报告（`InstallReports）说明谁输了、为什么。
+
+**工具的可见性**（`plugins/harness/installed-tool.ts:32`）：
+
+```ts
+export function installedTool(tool: Given): Installed {
+  const { deferred: _deferred, callers, ...given } = tool.scope === "main" ? mainOnly(tool) : tool;
+  const bound: Installed = { ...given, execute: (args, api, context) =>
+      given.execute(args, api, withRequestInvocation(api, context)) };
+  if (tool.direct !== true) return { ...bound, deferred: true, callers: ["tools"] };
+  return callers === undefined ? bound : { ...bound, callers };
+}
+```
+
+- `tool.direct !== true` ⇒ 工具**藏在 code mode 后面**：它是 `deferred`，调用者是 `["tools"]`——**脚本调它，模型不直接调**；
+- `tool.direct === true` ⇒ 工具保留自己的调用者（模型可以直接调）；
+- `tool.scope === "main"` ⇒ `mainOnly` 包住 `execute`，除非 `topLevel(api, context)` 否则 `forbidden`——**只有主 agent 能跑的工具**（subagent 不行）。
+
+**again-when**（`plugins/harness/again-when.ts:11`）：
+
+```ts
+export function againWhen<T, D>(watchables, decides)
+```
+
+返回一个 part 的 `again`：它观察每个 `NativeWatchable`；当某个被观察的值到来、且 `decides(value)` 与给过的不同，就调 `refresh()` **一次**。`againAll(...)`（`:43`）合并多个 `again`，在第一个变化时**只**调一次 refresh。
+
+> 所以一个 part 声明**自己什么时候过时**（"我持有的东西的答案变了，就刷新我"），harness 重跑这个 part，而不是端上一个过时的形状。
+
+**系统提示词**的拼装顺序（Durable 的 prompt sections）：
+
+1. harness 自己的扩展 `own.before`——**code mode** 段与 **SENDERS** 段；
+2. 每个已安装 part 的 `prompt` 段；
+3. `own.after`——replies 与 fit-images。
+
+### 8.7 start pass：谁该有 worker
+
+`plugins/sessions/start-pass.ts:45` 的 `serveStartPass` 贡献对象 `sessionsPlugin.id("start-pass")`。它观察 `WorkerRunners` 与 `WorkerRunnerWraps` 两个 registry；**registry 一变就取消正在跑的 pass** 并给计数器加一。
+
+- `start(session, context)` 在服务器根上 hold `SessionStart`；
+- `startLive` 用 `things.archivedOf` 过滤归档的 workspace，然后**同时最多起 4 个**（`AT_ONCE = 4`）；
+- 每个 pass 先 `sweepGone(runner, store, context)`，再翻页 `store.agents.pending`（`pending` = `busy>0 || wakeAt>0 || active===1`）。
+
+它的来源是 **A 自己的行**——worker 在报告它的那个 commit 里写下的——**不是** World 的 `attention`（后者是 commit 之后发布的投影，没有唤醒）。
+
+### 8.8 会话侧插件
 
 | 插件 | 职责 |
 | --- | --- |
-| `pi.sessions` | session workspace kind、agent thing、conversations、subagents、start pass（起 worker）、sweep（清理无主数据） |
+| `pi.sessions` | session workspace kind、agent thing、conversations、subagents、start pass、sweep |
 | `pi.harness` | agent 的运行时：kind 的工具与 part、things 工具、code mode、工具开关 |
 | `pi.transcript` | conversation 的转录与 composer |
 | `pi.subagents` | subagent 的卡片与切换 |
-| `pi.context` | agent 检索自己对话的历史、handoff |
+| `pi.context` | agent 检索自己对话的历史、handoff 到新上下文 |
 | `pi.prompt` | 什么进入 agent 的提示词：指令、AGENTS.md、skills、模板 |
 | `pi.tools` | 编码工具 read/write/edit/bash 及其卡片 |
 | `pi.terminals` / `pi.files` | 终端与文件 |
@@ -879,13 +1270,109 @@ Durable 的核心不变量：**Session 原子地提交「不可变 entry、完�
 | `pi.providers` / `pi.model-tools` | 模型 provider 与其工具 |
 | `pi.mcp` | MCP 服务器 |
 
-### 8.5 Code Mode：脚本沙箱
+### 8.9 Code Mode：脚本沙箱
 
 大多数工具藏在 code mode 后面：agent 写脚本调用 `api("<namespace>")` 来描述某个命名空间的工具（`plugins/harness/codemode.ts`）。
 
 - 每个脚本跑在**自己的 worker 线程 + 自己的 QuickJS VM** 里，所以计算脚本永远不阻塞 session worker 的线程，Stop 能立刻结束它；
 - VM 堆上限 `CODEMODE_HEAP_BYTES = 64 MiB`（固定值：它是 VM 指纹的一部分，Durable 在脚本开始时记录，改了会让所有脚本变成"沙箱变了"的中断重启）；
 - 沙箱**在第一个脚本时才创建，永不关闭**：它的线程只有脚本的线程，每个线程随脚本结束。
+
+### 8.10 一个插件怎么定义一个新 kind（四步）
+
+以 `plugins/markdown-documents/` 为例（文档推荐的范本）：
+
+**① `contract.ts`**——kind 作为数据：
+
+```ts
+export const DocumentKind = markdownDocumentsPlugin.thing("document", {
+  version: 1,
+  make: { atLeast: editor },
+  state: { ...DocumentText.state },
+  methods: { edit, send, readText, writeText, ...DocumentText.methods },
+  events: { ...DocumentText.events },
+  ticks: {
+    read:  { label: messages.message("tickRead"),  gives: ["readText", "send", ...], atLeast: viewer },
+    write: { label: messages.message("tickWrite"), gives: ["read", "writeText", "edit", ...], atLeast: participant },
+  },
+  input: obj({ markdown: opt(DocumentMarkdown) }),
+});
+export type DocumentId = IdOf<typeof DocumentKind>;
+```
+
+声明规则：短名是 kebab-case；kind、workspace kind 与 interface **共用一个名字空间**；**一个插件服务一个 kind**；**每个成员都挂在某个 tick 下**；能编辑的 tick 给出能读的那个；`make: { atLeast }` 说谁可以建；`input` 是 make 交出的东西，**在服务器上检查，绝不是秘密**；`override: true` 表示"每地一个，最近的赢"，默认是叠加；`placeAtLeast` 是禁用/移动/删除它需要的 rung。
+
+**② `server.ts`**——服务端：
+
+```ts
+export default defineFacet((host) => {
+  thingServer(host, DocumentKind, {
+    texts: [Text],
+    implement: ({ thing, workspace, caller, self }) => {
+      const text = Text.at(self, thing, caller);            // 只在工厂里
+      const given = self.get(Gives, { workspace, callerKey: callerKeyOf(caller) }).answers;
+      return {
+        ...text.members,
+        readText: async (_args, ctx) => ({ markdown: (await text.read(ctx)).text }),
+        writeText: async ({ markdown }, ctx) => { await text.setText(markdown, ctx); return null; },
+        edit: async ({ edits }, ctx) => { await text.replace(edits, ctx); return null; },
+        send: (args, ctx) => sent({ … }, args, ctx),
+      };
+    },
+    making: async ({ thing, input }, ctx) => { await Text.start(thing, input.markdown ?? "", ctx); },
+  });
+});
+```
+
+`thingServer`（`src/things/thing-server.ts:107`）替你做这些事：把 kind 的数据贡献给 `ThingKinds` registry；**每个 (thing, caller) 服务一个对象**并带**唯一准入** `admitThing(Kind.contract)`；把每个方法换成**被计数的**（每次调用都归到它自己的 thing 与 workspace 下）；加上实时的 `name` 成员（**实时读，永不准入**，所以改名不重新准入任何人）；服务 kind 的 `values` 与 `texts`。
+
+**kind 的五个钩子**：
+
+| 钩子 | 何时 | 规则 |
+| --- | --- | --- |
+| `implement` | 每个调用方 | `{thing, workspace, caller, granted, self}`；**不做访问检查**——没给的东西在对象上就不存在 |
+| `making` | make 的 commit 之前 | 只准备该 thing 的 `deleted` 会清掉的东西 |
+| `made` | commit 之后 | 幂等，会被重试 |
+| `deleted` | thing 没了之后，或 make 被拒 | 会重试，在旁边的调用之后重跑 |
+| `workspaceGone` | 一个 workspace 没了 | 清掉按 workspace 的数据 |
+
+**③ `worker.ts`**——给 agent 的工具：
+
+```ts
+export default defineFacet((_host, self) => {
+  switchedTools(self, DocumentToolsKind, ({ here }) => [read(), write(), edit(), make(here)], DOCUMENTS);
+  switchesTools(self, DocumentToolsKind, { namespace: DOCUMENTS, makes: "a document", names: DOCUMENT_SWITCHES, seed: "Document tools" });
+  thingMention(self, DocumentKind, { expand: documentText });
+});
+```
+
+- `switchedTools`——一个**工具集 kind** 的工具：每个工具在它的开关开着时可用。集合本身是一个 thing，开关是它的值，kind 用 `toolSwitches(...)` 声明；
+- `switchesTools`——这个集合自己的 make/配置/开关列表；
+- `thingMention`——提到这个 kind 时展开成什么；
+- 一个**塑形（shaping）**的 kind 则用 `thingHarness`（一个 part，不是工具）。
+
+每个工具"**为它这一次调用打开它要操作的东西**，像 agent 那样，然后检查它的 tick"——这个 tick 检查就是 `withTicks` / `getThingWith` 的模式。
+
+**④ `web.tsx`**——页面侧：
+
+```ts
+export default defineFacet((_host, self) => {
+  thingPage(self, DocumentKind, {
+    title: messages.message("kindTitle"),
+    icon: DraftIcon,
+    views: [{ id: DocumentView, title: messages.message("view"), area: "main",
+              component: DocumentScreen, read: DOCUMENT_READ, keepMounted: true }],
+  });
+  switchesPage(self, DocumentToolsKind, { … });
+  thingMention(self, DocumentKind, { title: …, icon: DraftIcon });
+  entryRenderer(self, DocumentComments, DocumentCommentsBody);
+  self.contribute(Translations, messages.translations);
+});
+```
+
+- `views` 是 `{ id, title, area, component, read, keepMounted }`；
+- **配置类 kind**（设置、凭据、指令）声明 `configuration: true`，**内容类**（文档、看板）不声明——Pi Roam 于是按 place 共享它，并把前者折进 "+ New" 里的 Configuration；
+- `make: { component }` 注册一个新建表单。
 
 ---
 
@@ -1097,7 +1584,21 @@ new WebSocket(`${location.origin.replace(/^http/, "ws")}/chord`,
 
 **代价**：需要 staging（把新 setup 预演一遍再提交），这让 reload 变贵；但换来的是"改一行代码不会杀掉正在跑的 agent"。
 
-### 12.8 已知的取舍与代价
+### 12.9 值得带走的铁律
+
+这一层文档自己的 footguns（`docs/things.md`、`docs/sessions.md`、`docs/harness.md`），每条都是踩过的坑：
+
+- **不要手工展开一个 answer。** 只有两种形式：`granted`（集合）和 `answer`（数据）。
+- **不要从别的插件读 things store。** World 读的是缓存表，store 是唯一写者——你会读到陈旧或未写的状态。
+- **事实要写在 kind 自己的 commit 里**，不要放在后续的写里。
+- **一个后台写可能把已删除东西的行带回来**——退休流程会在旁边的调用之后再跑一次。
+- **方法的工作必须被 await**——`made` 会被重试，但里面一个没 await 的写会丢。
+- **`made` 钩子不能放 workspace 的行**——workspace 已经存在了。
+- **最近的那一行不能盲目取**——`roleAt` 往上走，路上第一个行赢，还要处理私有 place 的递归。
+- **报告的 incarnation 来自 context**，绝不来自报告；围栏在 commit 内部还要再查一次。
+- **整值 setter 会丢掉并发的部分修改**——一个方法只改它点名的部分。
+
+### 12.10 已知的取舍与代价
 
 - **多层抽象的代价**：一个"加一个工具"的动作要穿过 kind → tick → harness → Durable 四层。仓库里 44 个插件、约 30 万行插件代码，正是这个抽象的价格。
 - **文档的体量**：`apps/roam/docs/` 约 3 万行，`target-api.md` 一篇就 1.1 万行；`docs/README.md` 明确要求"永远不要通读"，按任务给行号范围。这套系统自身已经需要一套"读法"。
